@@ -77,6 +77,9 @@ function createWindow() {
 
 app.whenReady().then(() => {
   const appleSession = session.fromPartition('persist:apple');
+  app.on('child-process-gone', (_e, d) => {
+    console.error(`[auralis] child-process-gone type=${d.type} reason=${d.reason} code=${d.exitCode} service=${d.service || ''}`);
+  });
   appleSession.setUserAgent(CHROME_UA, 'en-US');
   appleSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(true));
 

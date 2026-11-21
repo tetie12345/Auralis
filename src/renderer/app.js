@@ -59,6 +59,7 @@ const TAP_JS = `(() => {
       authorized: !!mk.isAuthorized, state: mk.playbackState,
       time: 0, dur: 0, vol: mk.volume == null ? 1 : mk.volume,
       shuffle: mk.shuffleMode === 1,
+      qlen: (mk.queue._queueItems || []).length, initiated: !!mk.queue.isInitiated,
       sf: mk.storefrontId || (mk.services.mediaAPIAccess && mk.services.mediaAPIAccess.storefrontId) || '',
       item: null,
     };
@@ -77,6 +78,8 @@ const TAP_JS = `(() => {
         window.__auralisState.authorized = !!mk.isAuthorized;
         window.__auralisState.vol = mk.volume == null ? 1 : mk.volume;
         window.__auralisState.shuffle = mk.shuffleMode === 1;
+        window.__auralisState.qlen = (mk.queue._queueItems || []).length;
+        window.__auralisState.initiated = !!mk.queue.isInitiated;
         window.__auralisState.sf = mk.storefrontId || window.__auralisState.sf;
         window.__auralisState.state = mk.playbackState;
       } catch (e) {}
@@ -158,6 +161,12 @@ const State = {
   auth: false,
   item: null,
   playing: false,
+  userPaused: false,   // set by togglePlay so the watchdog never fights the user
+  stall: 0,            // consecutive polls "should be playing but isn't"
+  recoverTries: 0,
+  lastGood: 0,         // last playback time we saw advancing
+  lastCid: '',         // last track we saw playing (survives item-wipe on reload)
+  lastGoodAt: 0,
   time: 0,
   dur: 0,
   lastTime: null,
@@ -596,6 +605,14 @@ function handleState(s) {
   const timeAdvanced = State.lastTime != null && s.time > State.lastTime + 0.01 && s.time > 0;
   State.lastTime = s.time;
   State.playing = s.state === 2 || timeAdvanced;
+  if (timeAdvanced || (s.state === 2 && s.time > 0)) {
+    State.lastGood = s.time;
+    State.lastGoodAt = Date.now();
+  }
+  if (timeAdvanced) { State.stall = 0; State.recoverTries = 0; }
+  // state claims playing but time is frozen: silent stream death
+  if (s.state === 2 && !timeAdvanced) State.frozen = (State.frozen || 0) + 1;
+  else State.frozen = 0;
   $('#pb-play').innerHTML = window.icon(State.playing ? 'pause' : 'play', 23);
   window.auralis.audioPaused(!State.playing);
   State.dur = s.dur || (s.item ? s.item.ms / 1000 : 0);
@@ -622,6 +639,7 @@ function handleState(s) {
     highlightPlayingRow(it.cid || it.id);
   } else if (it) {
     State.item = it;
+    State.lastCid = it.cid || it.id;
   }
   if (!s.item && State.item) {
     State.item = null; State.lastItemId = null; State.lyricKey = '';
@@ -632,6 +650,65 @@ function handleState(s) {
   // volume reflect once
   if (Math.abs(($('#pb-vol').value / 100) - s.vol) > 0.02 && !volumeDragging) {
     $('#pb-vol').value = Math.round(s.vol * 100);
+  }
+  playbackWatchdog(s);
+}
+
+/* Watchdog: if we were playing and audio silently died (GPU-process crash
+   tearing down the player page, DRM license drop, stream error — all wipe or
+   stall the queue), resume at the last good position instead of leaving the
+   user with a stopped track that restarts from 0. Never fights the user:
+   skips user pauses, sign-in (webview shown), seeking, buffering and track
+   ends. */
+function playbackWatchdog(s) {
+  // frozen while claiming to play (6 s): silent stream death
+  if ((State.frozen || 0) >= 12 && !State.userPaused && !State.seeking && !State.webviewShown
+      && !(s.dur && s.time >= s.dur - 2.5)) {
+    State.frozen = 0;
+    recoverPlayback(s).catch(() => {});
+    return;
+  }
+  if (State.playing) return;
+  if (State.userPaused || State.seeking || State.webviewShown) { State.stall = 0; return; }
+  if (!State.auth || s.state === 1) return; // buffering/loading
+  // a genuinely empty session (nothing was ever played) is not a stall
+  if (!State.lastCid || !State.lastGoodAt) return;
+  const atEnd = s.dur && s.time >= s.dur - 2.5;
+  if (atEnd) return;
+  // queue wiped while nothing plays: only worth restoring if it JUST happened
+  const queueGone = s.qlen === 0 && (!s.initiated || s.time === 0);
+  const recent = Date.now() - State.lastGoodAt < 5 * 60 * 1000;
+  if (queueGone && !recent) return;
+  State.stall++;
+  if (State.stall >= 6) { // ~3 s of silence
+    State.stall = 0;
+    recoverPlayback(s).catch(() => {});
+  }
+}
+
+async function recoverPlayback(s) {
+  const cid = (State.item && (State.item.cid || State.item.id)) || State.lastCid;
+  if (!cid) return;
+  State.recoverTries = (State.recoverTries || 0) + 1;
+  if (State.recoverTries > 3) {
+    toast('Playback keeps stopping — press play to restart');
+    return;
+  }
+  toast('Playback hiccup — resuming…');
+  const queueGone = !s || s.qlen === 0;
+  if (!queueGone) {
+    // queue intact: plain play() resumes at the pause point
+    const r = await Apple.exec(`(() => { const mk = MusicKit.getInstance(); return mk.play().then(() => 'ok').catch(e => 'ERR ' + e); })()`);
+    if (r && !String(r).startsWith('ERR')) { State.userPaused = false; return; }
+  }
+  // queue wiped (page reloaded / crash): rebuild it, then jump back in time
+  const r = await Apple.play([cid]);
+  if (State.lastGood > 3) Apple.seek(State.lastGood);
+  if (r && String(r).startsWith('ERR')) {
+    toast('Could not resume playback');
+  } else {
+    State.userPaused = false;
+    State.queueSig = '';
   }
 }
 
@@ -1183,14 +1260,19 @@ function toggleFullscreen() {
 function togglePlay() {
   const wasPlaying = State.playing;
   if (!wasPlaying && !State.item) { toast('Nothing to play yet'); return; }
+  State.userPaused = wasPlaying; // pausing: watchdog must not auto-resume
   $('#pb-play').innerHTML = window.icon(wasPlaying ? 'play' : 'pause', 23);
   // IIFE: a bare `const mk` would pollute the webview's global scope and make
   // every subsequent command throw "already declared"
   Apple.exec(`(() => { const mk=MusicKit.getInstance(); try { return (${wasPlaying ? 'mk.pause()' : 'mk.play()'}).then(()=>'ok').catch(e=>'ERR '+e); } catch(e) { return 'ERR '+String(e); } })()`)
     .then((r) => {
-      // play() with an empty/stale queue fails — fall back to the last track
+      // play() with an empty/stale queue fails — fall back to the last track,
+      // resumed at the position we left off (a fresh setQueue starts at 0:00)
       if (r && String(r).startsWith('ERR') && !wasPlaying && State.item) {
-        Apple.play([State.item.cid]);
+        Apple.play([State.item.cid]).then((r2) => {
+          if (State.time > 3) Apple.seek(State.time);
+          if (r2 && String(r2).startsWith('ERR')) toast('Could not play: ' + String(r2).slice(4, 60));
+        });
       }
     })
     .catch((e) => console.warn('togglePlay failed:', e));
