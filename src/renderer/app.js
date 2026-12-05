@@ -602,6 +602,22 @@ function handleState(s) {
     }
   }
   // "playing" = explicit state OR playback time advancing since last poll
+  // silent restart-to-zero: a stream error can make the player restart the SAME
+  // item at 0:00 on its own (observed after network hiccups, state 2 -> 4 -> 2).
+  // Pull it back to the last good position — but never fight a deliberate user
+  // action (seek/prev/play) or repeat forever. MUST run BEFORE lastTime/lastGood
+  // are overwritten below, or the regression is invisible.
+  const itNow = s.item;
+  const sameItem = itNow && State.lastItemId === (itNow.cid || itNow.id);
+  const regressed = sameItem && State.lastTime != null && s.time + 0.01 < State.lastTime
+    && (State.lastTime - s.time) > 10 && (State.lastGood || 0) > 20;
+  if (regressed && !State.seeking && Date.now() - (State.userActionAt || 0) > 6000
+      && Date.now() - (State.lastCorrectAt || 0) > 30000 && (State.corrects || 0) < 3) {
+    State.corrects = (State.corrects || 0) + 1;
+    State.lastCorrectAt = Date.now();
+    toast('Recovered after stream hiccup');
+    Apple.seek(State.lastGood);
+  }
   const timeAdvanced = State.lastTime != null && s.time > State.lastTime + 0.01 && s.time > 0;
   State.lastTime = s.time;
   State.playing = s.state === 2 || timeAdvanced;
@@ -634,6 +650,9 @@ function handleState(s) {
     State.lastItemId = it.id;
     State.item = it;
     State.lyricKey = '';
+    // stale position from the PREVIOUS track (e.g. its very end) must never be
+    // used as a recovery seek target on the new one
+    State.lastGood = 0;
     Lyrics.reset();
     refreshNowPlaying();
     highlightPlayingRow(it.cid || it.id);
@@ -697,9 +716,19 @@ async function recoverPlayback(s) {
   toast('Playback hiccup — resuming…');
   const queueGone = !s || s.qlen === 0;
   if (!queueGone) {
-    // queue intact: plain play() resumes at the pause point
-    const r = await Apple.exec(`(() => { const mk = MusicKit.getInstance(); return mk.play().then(() => 'ok').catch(e => 'ERR ' + e); })()`);
-    if (r && !String(r).startsWith('ERR')) { State.userPaused = false; return; }
+    // queue intact: plain play() resumes at the pause point — EXCEPT when the
+    // stream died: MusicKit then restarts the item at 0:00 (observed live after
+    // a network hiccup flips state 2 -> 4). Verify the position after play and
+    // pull it back to the last good one if it reset.
+    const r = await Apple.exec(`(() => { const mk = MusicKit.getInstance(); return mk.play().then(() => new Promise(res => setTimeout(() => { const t = (mk.currentPlaybackTime != null) ? mk.currentPlaybackTime : (window.__auralisState ? window.__auralisState.time : null); res(t == null ? -1 : t); }, 700))).catch(e => 'ERR ' + e); })()`);
+    if (r && !String(r).startsWith('ERR')) {
+      State.userPaused = false;
+      const t = Number(r);
+      if (State.lastGood > 5 && t >= 0 && (t < 1.5 || t < State.lastGood - 3)) {
+        await Apple.seek(State.lastGood);
+      }
+      return;
+    }
   }
   // queue wiped (page reloaded / crash): rebuild it, then jump back in time
   const r = await Apple.play([cid]);
@@ -1261,6 +1290,7 @@ function togglePlay() {
   const wasPlaying = State.playing;
   if (!wasPlaying && !State.item) { toast('Nothing to play yet'); return; }
   State.userPaused = wasPlaying; // pausing: watchdog must not auto-resume
+  State.userActionAt = Date.now();
   $('#pb-play').innerHTML = window.icon(wasPlaying ? 'play' : 'pause', 23);
   // IIFE: a bare `const mk` would pollute the webview's global scope and make
   // every subsequent command throw "already declared"
@@ -1324,10 +1354,10 @@ async function init() {
 
   // transport
   $('#pb-play').addEventListener('click', togglePlay);
-  $('#pb-next').addEventListener('click', () => Apple.next());
-  $('#pb-prev').addEventListener('click', () => Apple.prev());
+  $('#pb-next').addEventListener('click', () => { State.userActionAt = Date.now(); Apple.next(); });
+  $('#pb-prev').addEventListener('click', () => { State.userActionAt = Date.now(); Apple.prev(); });
   $('#pb-seek').addEventListener('input', () => { State.seeking = true; $('#pb-time').textContent = fmtTime(($('#pb-seek').value / 1000) * State.dur); paintRange($('#pb-seek')); });
-  $('#pb-seek').addEventListener('change', () => { Apple.seek(($('#pb-seek').value / 1000) * State.dur); State.seeking = false; });
+  $('#pb-seek').addEventListener('change', () => { State.userActionAt = Date.now(); Apple.seek(($('#pb-seek').value / 1000) * State.dur); State.seeking = false; });
 
   $('#pb-vol').addEventListener('input', () => { Apple.setVol($('#pb-vol').value / 100); paintRange($('#pb-vol')); });
   $('#pb-lyrics').addEventListener('click', () => { setView('now'); showNowTab('lyrics'); });
